@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: oksudo-x86_64-linux
+            headless: false
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: oksudo-x86_64-linux-headless
+            headless: true
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: oksudo-aarch64-macos
+            headless: false
+          - os: macos-15
+            target: x86_64-apple-darwin
+            artifact: oksudo-x86_64-macos
+            headless: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: |
+          if [ "${{ matrix.headless }}" = "true" ]; then
+            cargo build --release --target ${{ matrix.target }} -p oksudo
+            cargo build --release --target ${{ matrix.target }} -p oksudo-askpass --no-default-features
+          else
+            cargo build --release --target ${{ matrix.target }} -p oksudo -p oksudo-askpass
+          fi
+
+      - name: Package tarball
+        run: |
+          mkdir -p dist/${{ matrix.artifact }}
+          cp target/${{ matrix.target }}/release/oksudo dist/${{ matrix.artifact }}/
+          cp target/${{ matrix.target }}/release/oksudo-askpass dist/${{ matrix.artifact }}/
+          cp README.md dist/${{ matrix.artifact }}/
+          tar -C dist -czf dist/${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+
+  publish-release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz \
+            --generate-notes \
+            --title "${GITHUB_REF_NAME}"

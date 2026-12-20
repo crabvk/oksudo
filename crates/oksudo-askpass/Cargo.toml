@@ -1,0 +1,22 @@
+[package]
+name = "oksudo-askpass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["gui"]
+gui = ["dep:iced"]
+
+[dependencies]
+oksudo-core.workspace = true
+iced = { workspace = true, optional = true }
+jiff.workspace = true
+rpassword.workspace = true
+rustix.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true

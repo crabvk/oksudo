@@ -1,0 +1,21 @@
+[package]
+name = "oksudo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oksudo-core.workspace = true
+clap.workspace = true
+jiff.workspace = true
+rpassword.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
