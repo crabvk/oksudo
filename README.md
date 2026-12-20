@@ -4,13 +4,7 @@ Stop using `NOPASSWD` sudoers for AI coding agents — approve each `sudo` comma
 
 `oksudo` wraps `sudo -k -A` and pairs it with `oksudo-askpass`, an approval helper that encrypts your sudo password in-process with [age](https://age-encryption.org/) and displays a CPU-rendered [iced](https://iced.rs/) dialog showing the target user, caller process chain with PID, working directory, and command before decrypting anything.
 
-```bash
-$ oksudo id
-# Opens approval dialog:
-#   as root | Caller: foot -> fish -> sudo (4024) | Command: id
-#   [Deny (Esc)]   [Allow (Alt+Y)]
-uid=0(root) gid=0(root) groups=0(root)
-```
+![oksudo approval dialog triggered by an AI coding agent running a root command](docs/screenshot.png)
 
 Denying the dialog, pressing `Esc`, closing the window, or letting the 60-second timer expire exits before touching your key or decrypting the password. `Allow` stays disabled for the first 350 ms so a stray click or keypress intended for another window cannot approve a newly focused prompt.
 
