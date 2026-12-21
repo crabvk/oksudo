@@ -20,7 +20,7 @@
 
 3. Run privileged commands headlessly:
    - **Interactive terminal:** `oksudo-askpass` writes the prompt directly to `/dev/tty` and reads your 6-digit code.
-   - **Non-interactive (`$TOTP`):** Because `sudo` strips environment variables under default `env_reset`, passing `TOTP="123456" oksudo <cmd>` requires preserving `TOTP` in a `sudoers` drop-in:
+   - **Non-interactive (`$TOTP`):** Because `sudo` strips environment variables under default `env_reset`, passing `TOTP="123456" oksudo run -c '...'` requires preserving `TOTP` in a `sudoers` drop-in:
      ```text
      Defaults:YOUR_USERNAME env_keep += "TOTP"
      ```
@@ -35,13 +35,13 @@ Each TOTP code is single-use: `oksudo-askpass` tracks the last accepted 30-secon
 On `sudo` 1.9.9+, configure [`pam_askpass_service`](https://www.sudo.ws/docs/man/sudoers.man/#pam_askpass_service) to require a password for `-A` calls while leaving normal `sudo` unchanged:
 
 1. Copy `/etc/pam.d/sudo` to `/etc/pam.d/oksudo-askpass` and replace the biometric/common auth include with password-only authentication (for local Unix accounts: `auth required pam_unix.so`; adapt if you use SSSD, LDAP, or MFA).
-2. Add a `sudoers` drop-in via `oksudo visudo -f /etc/sudoers.d/oksudo-askpass`:
+2. Add a `sudoers` drop-in via `sudo visudo -f /etc/sudoers.d/oksudo-askpass`:
    ```text
    Defaults:YOUR_USERNAME pam_askpass_service="oksudo-askpass"
    ```
 3. Validate and test:
    ```bash
-   oksudo visudo -c
+   oksudo run -c 'visudo -c'
    oksudo doctor --test
    ```
 

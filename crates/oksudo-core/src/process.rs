@@ -1,7 +1,16 @@
-use std::path::Path;
+use std::path::{Component, Path};
 
 use rustix::process::getppid;
 use rustix::system::uname;
+
+use crate::config::{TRUSTED_SHELL_DIRS, path_basename};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellScriptDisplay {
+    pub shell: String,
+    pub prefixes: Vec<String>,
+    pub script: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessContext {
@@ -10,6 +19,7 @@ pub struct ProcessContext {
     pub caller_chain: Vec<String>,
     pub target_user: String,
     pub command: String,
+    pub shell_script: Option<ShellScriptDisplay>,
     pub raw_argv: Vec<String>,
 }
 
@@ -37,7 +47,7 @@ pub fn inspect_pid(pid: u32) -> ProcessContext {
     let process_name = read_process_name(pid).unwrap_or_else(|| "unknown".to_string());
     let raw_argv = read_cmdline(pid).unwrap_or_default();
     let caller_chain = read_caller_chain(pid, 4);
-    let (target_user, command) = parse_sudo_argv(&raw_argv);
+    let (target_user, command, shell_script) = parse_sudo_argv_detailed(&raw_argv);
 
     ProcessContext {
         ppid: pid,
@@ -45,6 +55,7 @@ pub fn inspect_pid(pid: u32) -> ProcessContext {
         caller_chain,
         target_user,
         command,
+        shell_script,
         raw_argv,
     }
 }
@@ -67,6 +78,193 @@ pub fn sanitize_display(input: &str) -> String {
         }
     }
     out
+}
+
+/// Sanitizes untrusted multiline script text for approval UI display.
+///
+/// Preserves `\n` and `\t` for readability while escaping all other control characters
+/// (including `\r` even before `\n`, ANSI `\x1b`, NUL, C0/C1 controls) and Unicode
+/// bidirectional/format overrides so line-continuation or terminal spoofing is visible.
+pub fn sanitize_script_display(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            c if is_unsafe_display_char(c) => push_escaped_char(&mut out, c),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_known_shell_name(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "elvish"
+            | "pwsh"
+            | "osh"
+            | "ysh"
+    )
+}
+
+fn is_trusted_shell_display_path(shell_arg: &str) -> bool {
+    if !shell_arg.contains('/') {
+        return true;
+    }
+    let path = Path::new(shell_arg);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if TRUSTED_SHELL_DIRS
+        .iter()
+        .any(|dir| parent == Path::new(dir))
+    {
+        return true;
+    }
+    // Canonicalized Homebrew shell binaries on macOS (e.g. /opt/homebrew/Cellar/fish/3.7.1/bin/fish)
+    parent.file_name().and_then(|s| s.to_str()) == Some("bin")
+        && (parent.starts_with("/opt/homebrew/Cellar") || parent.starts_with("/usr/local/Cellar"))
+}
+
+fn detect_shell_script(remaining: &[String], prefixes: &[String]) -> Option<ShellScriptDisplay> {
+    let [shell_arg, flag, script_raw] = remaining else {
+        return None;
+    };
+    if flag != "-c" || shell_arg.is_empty() {
+        return None;
+    }
+    let shell_name = path_basename(shell_arg).unwrap_or(shell_arg);
+    if !is_known_shell_name(shell_name) {
+        return None;
+    }
+    let display_shell = if is_trusted_shell_display_path(shell_arg) {
+        sanitize_display(shell_name)
+    } else {
+        sanitize_display(shell_arg)
+    };
+    Some(ShellScriptDisplay {
+        shell: display_shell,
+        prefixes: prefixes.to_vec(),
+        script: sanitize_script_display(script_raw),
+    })
+}
+
+fn is_safe_ps_sudo_short_cluster(short: &str) -> bool {
+    !short.is_empty()
+        && short
+            .chars()
+            .all(|ch| matches!(ch, 'A' | 'E' | 'H' | 'P' | 'S' | 'k' | 'n'))
+}
+
+/// Parses `ps -ww -o args=` output into an argv vector.
+///
+/// Because `ps -o args=` joins argv with unescaped spaces, we only collapse the
+/// remainder after `<known-shell> -c ` into a single script argument when the
+/// prefix matches the strict, non-space-injectable `sudo ... -- <shell> -c `
+/// pattern emitted by `oksudo run` (no `-p`, `-D`, `-R`, or unknown flags before
+/// `--`). All other lines fall back to plain whitespace splitting so an attacker
+/// cannot smuggle `<shell> -c ` inside a flag value to spoof a script display.
+pub fn parse_ps_args_output(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw
+        .strip_suffix('\n')
+        .unwrap_or(raw)
+        .trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let fallback = || -> Option<Vec<String>> {
+        let parts: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+        if parts.is_empty() { None } else { Some(parts) }
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = trimmed;
+    let mut saw_double_dash = false;
+    let mut expect_safe_opt_arg = false;
+
+    while !rest.is_empty() {
+        let token_end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        let after_token = &rest[token_end..];
+
+        if saw_double_dash {
+            let after_dash_count = parts
+                .iter()
+                .rposition(|p| p == "--")
+                .map_or(0, |pos| parts.len() - pos - 1);
+            if after_dash_count == 1
+                && token == "-c"
+                && let Some(prev) = parts.last()
+                && path_basename(prev).is_some_and(is_known_shell_name)
+                && let Some(script) = after_token.strip_prefix(' ')
+            {
+                parts.push(token.to_string());
+                parts.push(script.to_string());
+                return Some(parts);
+            }
+            if after_dash_count >= 1 {
+                return fallback();
+            }
+        } else {
+            let safe_token = if parts.is_empty() {
+                let first = path_basename(token).unwrap_or(token);
+                first == "sudo" || first.starts_with("sudo.")
+            } else if expect_safe_opt_arg {
+                expect_safe_opt_arg = false;
+                true
+            } else if token == "--" {
+                saw_double_dash = true;
+                true
+            } else if matches!(token, "-u" | "-g" | "--user" | "--group") {
+                expect_safe_opt_arg = true;
+                true
+            } else if token.starts_with("--user=")
+                || token.starts_with("--group=")
+                || matches!(
+                    token,
+                    "--reset-timestamp"
+                        | "--askpass"
+                        | "--preserve-env"
+                        | "--set-home"
+                        | "--preserve-groups"
+                        | "--stdin"
+                        | "--non-interactive"
+                )
+            {
+                true
+            } else {
+                token
+                    .strip_prefix('-')
+                    .is_some_and(|s| !s.starts_with('-') && is_safe_ps_sudo_short_cluster(s))
+            };
+
+            if !safe_token {
+                return fallback();
+            }
+        }
+
+        parts.push(token.to_string());
+        rest = after_token.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    }
+
+    if parts.is_empty() { None } else { Some(parts) }
 }
 
 fn is_unsafe_display_char(ch: char) -> bool {
@@ -287,17 +485,20 @@ fn parse_short_flags(short: &str, next: Option<&String>, flags: &mut SudoFlags) 
 
 /// Parses `sudo` command-line arguments into `(target_user, display_command)`.
 pub fn parse_sudo_argv(argv: &[String]) -> (String, String) {
+    let (target_user, command, _) = parse_sudo_argv_detailed(argv);
+    (target_user, command)
+}
+
+/// Parses `sudo` command-line arguments into `(target_user, single_line_command, optional_shell_script)`.
+pub fn parse_sudo_argv_detailed(argv: &[String]) -> (String, String, Option<ShellScriptDisplay>) {
     if argv.is_empty() {
-        return ("root".to_string(), "Unknown command".to_string());
+        return ("root".to_string(), "Unknown command".to_string(), None);
     }
 
-    let first_name = Path::new(&argv[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&argv[0]);
+    let first_name = path_basename(&argv[0]).unwrap_or(&argv[0]);
 
     if first_name != "sudo" && !first_name.starts_with("sudo.") {
-        return ("root".to_string(), format_command(argv));
+        return ("root".to_string(), format_command(argv), None);
     }
 
     let mut flags = SudoFlags {
@@ -328,12 +529,17 @@ pub fn parse_sudo_argv(argv: &[String]) -> (String, String) {
             parse_short_flags(&arg[1..], next, &mut flags)
         };
         if flags.ambiguous {
-            return (sanitize_display(&flags.target_user), format_command(argv));
+            return (
+                sanitize_display(&flags.target_user),
+                format_command(argv),
+                None,
+            );
         }
     }
 
-    let remaining = if idx < argv.len() { &argv[idx..] } else { &[] };
+    let remaining = argv.get(idx..).unwrap_or_default();
     let mut parts = flags.visible_prefixes;
+    let mut shell_script = None;
     match flags.mode {
         SudoMode::Edit => {
             parts.push("sudoedit".to_string());
@@ -359,13 +565,22 @@ pub fn parse_sudo_argv(argv: &[String]) -> (String, String) {
         }
         SudoMode::Command => {
             if remaining.is_empty() {
-                return (sanitize_display(&flags.target_user), format_command(argv));
+                return (
+                    sanitize_display(&flags.target_user),
+                    format_command(argv),
+                    None,
+                );
             }
+            shell_script = detect_shell_script(remaining, &parts);
             parts.push(format_command(remaining));
         }
     }
 
-    (sanitize_display(&flags.target_user), parts.join(" "))
+    (
+        sanitize_display(&flags.target_user),
+        parts.join(" "),
+        shell_script,
+    )
 }
 
 pub fn format_command(args: &[String]) -> String {
@@ -504,15 +719,14 @@ fn read_cmdline(pid: u32) -> Option<Vec<String>> {
         return None;
     }
     let output = std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "args="])
+        .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
     let raw = String::from_utf8_lossy(&output.stdout);
-    let parts: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
-    if parts.is_empty() { None } else { Some(parts) }
+    parse_ps_args_output(&raw)
 }
 
 #[cfg(not(target_os = "linux"))]

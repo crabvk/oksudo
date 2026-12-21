@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 
@@ -18,6 +19,66 @@ pub fn prompt_tty_passphrase(description: &str) -> Option<SecretString> {
     rpassword::read_password().ok().map(SecretString::from)
 }
 
+fn read_tty_totp_code(user: &str, host: &str, proc_ctx: &ProcessContext) -> Option<String> {
+    let Ok(mut tty) = File::options().read(true).write(true).open("/dev/tty") else {
+        eprintln!("No TOTP code available. Set $TOTP or run from a terminal.");
+        return None;
+    };
+
+    let chain = format_caller_chain(&proc_ctx.caller_chain, &proc_ctx.process_name);
+    let safe_user = sanitize_display(user);
+    let safe_host = sanitize_display(host);
+    let safe_target = sanitize_display(&proc_ctx.target_user);
+
+    let (cmd_section, footer_summary) = if let Some(ss) = &proc_ctx.shell_script {
+        let shell_header = if ss.prefixes.is_empty() {
+            ss.shell.clone()
+        } else {
+            format!("{} ({})", ss.shell, ss.prefixes.join(" "))
+        };
+        let display_script = ss.script.strip_suffix('\n').unwrap_or(&ss.script);
+        let lines: Vec<&str> = display_script.split('\n').collect();
+        let line_count = lines.len();
+        let width = line_count.to_string().len();
+        let mut framed = String::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let _ = writeln!(framed, "  {:>width$} | {line}", idx + 1);
+        }
+        let line_word = if line_count == 1 { "line" } else { "lines" };
+        (
+            format!("Shell:   {shell_header}\nScript:\n{framed}"),
+            format!("Authorize as {safe_target} via {shell_header} ({line_count} {line_word})\n"),
+        )
+    } else {
+        let safe_cmd = sanitize_display(&proc_ctx.command);
+        (
+            format!("Command: {safe_cmd}\n"),
+            format!("Authorize as {safe_target}\n"),
+        )
+    };
+
+    let _ = write!(
+        tty,
+        "\n{}\nSUDO AUTHENTICATION REQUIRED\n{}\n\
+         User:    {safe_user}\n\
+         Host:    {safe_host}\n\
+         As:      {safe_target}\n\
+         Caller:  {chain} ({})\n\
+         {cmd_section}\
+         {}\n{footer_summary}Enter TOTP code to authorize: ",
+        "=".repeat(50),
+        "=".repeat(50),
+        proc_ctx.ppid,
+        "-".repeat(50),
+    );
+    let _ = tty.flush();
+
+    let mut reader = BufReader::new(tty);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    Some(line.trim().to_string())
+}
+
 pub fn prompt_totp(
     paths: &AppPaths,
     prompt: &CachedPrompt,
@@ -35,41 +96,10 @@ pub fn prompt_totp(
             syslog(SyslogLevel::Info, "TOTP code provided via $TOTP");
             val.trim().to_string()
         }
-        _ => {
-            let Ok(mut tty) = File::options().read(true).write(true).open("/dev/tty") else {
-                eprintln!("No TOTP code available. Set $TOTP or run from a terminal.");
-                return Ok(false);
-            };
-
-            let chain = format_caller_chain(&proc_ctx.caller_chain, &proc_ctx.process_name);
-            let safe_user = sanitize_display(user);
-            let safe_host = sanitize_display(host);
-            let safe_target = sanitize_display(&proc_ctx.target_user);
-            let safe_cmd = sanitize_display(&proc_ctx.command);
-
-            let _ = write!(
-                tty,
-                "\n{}\nSUDO AUTHENTICATION REQUIRED\n{}\n\
-                 User:    {safe_user}\n\
-                 Host:    {safe_host}\n\
-                 As:      {safe_target}\n\
-                 Caller:  {chain} ({})\n\
-                 Command: {safe_cmd}\n\
-                 {}\nEnter TOTP code to authorize: ",
-                "=".repeat(50),
-                "=".repeat(50),
-                proc_ctx.ppid,
-                "-".repeat(50),
-            );
-            let _ = tty.flush();
-
-            let mut reader = BufReader::new(tty);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                return Ok(false);
-            }
-            line.trim().to_string()
-        }
+        _ => match read_tty_totp_code(user, host, proc_ctx) {
+            Some(code) => code,
+            None => return Ok(false),
+        },
     };
 
     if code.is_empty() {

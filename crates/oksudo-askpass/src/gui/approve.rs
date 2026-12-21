@@ -68,12 +68,15 @@ pub(crate) fn view(
             text(&ctx.command)
                 .font(Font::MONOSPACE)
                 .size(14)
-                .color(Color::from_rgb8(226, 232, 240)),
+                .color(Color::from_rgb8(226, 232, 240))
+                .width(Fill),
         )
-        .height(Fill),
+        .width(Fill)
+        .height(Fill)
+        .spacing(8),
     )
     .width(Fill)
-    .height(112)
+    .height(Fill)
     .padding(12)
     .style(|_theme: &Theme| container::Style {
         background: Some(Background::Color(Color::from_rgb8(15, 23, 42))),
@@ -116,9 +119,8 @@ pub(crate) fn view(
         column![
             header,
             metadata_box(ctx),
-            text("Command").size(12).color(MUTED_TEXT),
+            text(ctx.command_label.as_str()).size(12).color(MUTED_TEXT),
             command_box,
-            space::vertical(),
             footer,
         ]
         .spacing(10)

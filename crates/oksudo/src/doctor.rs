@@ -1,13 +1,14 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use jiff::Timestamp;
 use oksudo_core::config::Config;
 use oksudo_core::credentials::{CredentialState, inspect_password};
 use oksudo_core::{AppPaths, Result};
 
-use crate::locate_askpass;
+use crate::{locate_askpass, resolve_shell};
 
 pub fn cmd_doctor(paths: &AppPaths, run_live_test: bool) -> Result<bool> {
     let mut all_ok = check_sudo_version();
@@ -15,19 +16,28 @@ pub fn cmd_doctor(paths: &AppPaths, run_live_test: bool) -> Result<bool> {
     let askpass_path = check_askpass(&mut all_ok);
     let config = check_config(paths, &mut all_ok);
 
-    if let Some(cfg) = &config {
+    let resolved_shell = if let Some(cfg) = &config {
         check_credential(paths, cfg, &mut all_ok);
-    }
+        check_shell(cfg, &mut all_ok)
+    } else {
+        None
+    };
 
     #[cfg(target_os = "linux")]
     check_linux_pam_advisory();
 
     if run_live_test {
-        if let Some(askpass) = askpass_path {
-            println!("\nRunning live test: sudo -k -A echo Success!");
+        if let (Some(askpass), Some(shell)) = (askpass_path, resolved_shell) {
+            println!(
+                "\nRunning live test: sudo -k -A -- {} -c 'echo Success!'",
+                shell.display()
+            );
             let output = Command::new("sudo")
-                .args(["-k", "-A", "echo", "Success!"])
+                .args(["-k", "-A", "--"])
+                .arg(&shell)
+                .args(["-c", "echo Success!"])
                 .env("SUDO_ASKPASS", &askpass)
+                .stdin(Stdio::null())
                 .output()?;
             if output.status.success() {
                 let msg = String::from_utf8_lossy(&output.stdout);
@@ -43,6 +53,20 @@ pub fn cmd_doctor(paths: &AppPaths, run_live_test: bool) -> Result<bool> {
     }
 
     Ok(all_ok)
+}
+
+fn check_shell(cfg: &Config, all_ok: &mut bool) -> Option<PathBuf> {
+    match resolve_shell(&cfg.default_shell, &cfg.allowed_shells) {
+        Ok(path) => {
+            println!("[OK]   shell: {} ({})", cfg.default_shell, path.display());
+            Some(path)
+        }
+        Err(err) => {
+            println!("[FAIL] shell: {err}");
+            *all_ok = false;
+            None
+        }
+    }
 }
 
 fn check_sudo_version() -> bool {
@@ -65,7 +89,7 @@ fn check_sudo_version() -> bool {
     }
 }
 
-fn check_askpass(all_ok: &mut bool) -> Option<std::path::PathBuf> {
+fn check_askpass(all_ok: &mut bool) -> Option<PathBuf> {
     match locate_askpass() {
         Ok(path) => {
             let mode = fs::metadata(&path).map_or(0, |m| m.permissions().mode() & 0o777);

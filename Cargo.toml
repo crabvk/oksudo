@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
@@ -32,6 +32,7 @@ sha1 = "0.10"
 subtle = "2.6"
 tempfile = "3.20"
 thiserror = "2.0"
+toml = "1.1"
 zeroize = "1.8"
 
 [workspace.lints.rust]

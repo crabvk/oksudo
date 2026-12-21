@@ -13,9 +13,10 @@ oksudo-core.workspace = true
 clap.workspace = true
 jiff.workspace = true
 rpassword.workspace = true
+rustix.workspace = true
 secrecy.workspace = true
-serde_json.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

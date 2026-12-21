@@ -239,9 +239,14 @@ pub fn cmd_config(paths: &AppPaths, args: &ConfigArgs) -> Result<bool> {
     let mut config = Config::load(&paths.config_file(), &paths.home)?;
 
     if args.show {
-        let pretty = serde_json::to_string_pretty(&config)
-            .map_err(|err| Error::Config(format!("failed to serialize config: {err}")))?;
-        println!("{pretty}");
+        print!("{}", config.to_toml_string()?);
+        return Ok(true);
+    }
+
+    if let Some(shell) = &args.default_shell {
+        config.default_shell.clone_from(shell);
+        config.save(&paths.config_file())?;
+        println!("Default shell set to {shell}.");
         return Ok(true);
     }
 
@@ -251,7 +256,7 @@ pub fn cmd_config(paths: &AppPaths, args: &ConfigArgs) -> Result<bool> {
         hours
     } else {
         return Err(Error::Config(
-            "specify --show, --no-expire, or --expire-hours N".into(),
+            "specify --show, --no-expire, --expire-hours N, or --default-shell SHELL".into(),
         ));
     };
 

@@ -62,6 +62,7 @@ pub(crate) struct ApprovalContext {
     pub target_user: String,
     pub caller_chain: String,
     pub cwd: String,
+    pub command_label: String,
     pub command: String,
     pub timeout_secs: u64,
 }
@@ -139,7 +140,7 @@ impl AskpassApp {
     }
 
     fn handle_tick(&mut self, now: Instant) -> Task<Message> {
-        match &mut self.stage {
+        let (deadline, remaining_secs, timeout_msg) = match &mut self.stage {
             Stage::Approve {
                 started_at,
                 deadline,
@@ -149,25 +150,20 @@ impl AskpassApp {
                 if !*allow_enabled && now.duration_since(*started_at) >= ANTI_FAT_FINGER_DELAY {
                     *allow_enabled = true;
                 }
-                if now >= *deadline {
-                    return self.finish(DialogOutcome::Denied("approval dialog timed out".into()));
-                }
-                *remaining_secs = deadline.saturating_duration_since(now).as_secs() + 1;
-                Task::none()
+                (*deadline, remaining_secs, "approval dialog timed out")
             }
             Stage::Passphrase {
                 deadline,
                 remaining_secs,
                 ..
-            } => {
-                if now >= *deadline {
-                    return self
-                        .finish(DialogOutcome::Denied("passphrase dialog timed out".into()));
-                }
-                *remaining_secs = deadline.saturating_duration_since(now).as_secs() + 1;
-                Task::none()
-            }
+            } => (*deadline, remaining_secs, "passphrase dialog timed out"),
+        };
+
+        if now >= deadline {
+            return self.finish(DialogOutcome::Denied(timeout_msg.into()));
         }
+        *remaining_secs = deadline.saturating_duration_since(now).as_secs() + 1;
+        Task::none()
     }
 
     fn handle_allow(&mut self) -> Task<Message> {
@@ -320,6 +316,18 @@ pub fn run_dialog(
         }
     };
 
+    let (command_label, command) = match &proc_ctx.shell_script {
+        Some(ss) => {
+            let label = if ss.prefixes.is_empty() {
+                format!("Script ({})", ss.shell)
+            } else {
+                format!("Script ({}, {})", ss.shell, ss.prefixes.join(" "))
+            };
+            (label, ss.script.clone())
+        }
+        None => ("Command".to_string(), sanitize_display(&proc_ctx.command)),
+    };
+
     let approval_ctx = ApprovalContext {
         pid: proc_ctx.ppid,
         user: sanitize_display(user),
@@ -327,7 +335,8 @@ pub fn run_dialog(
         target_user: sanitize_display(&proc_ctx.target_user),
         caller_chain: format_caller_chain(&proc_ctx.caller_chain, &proc_ctx.process_name),
         cwd: sanitize_display(&cwd.display().to_string()),
-        command: sanitize_display(&proc_ctx.command),
+        command_label,
+        command,
         timeout_secs: config.approval_timeout_seconds,
     };
 
@@ -345,8 +354,9 @@ pub fn run_dialog(
     let platform_specific = window::settings::PlatformSpecific::default();
 
     let window_settings = window::Settings {
-        size: Size::new(560.0, 380.0),
-        resizable: false,
+        size: Size::new(640.0, 480.0),
+        min_size: config.dialog_resizable.then_some(Size::new(500.0, 360.0)),
+        resizable: config.dialog_resizable,
         position: window::Position::Centered,
         level: window::Level::AlwaysOnTop,
         exit_on_close_request: false,

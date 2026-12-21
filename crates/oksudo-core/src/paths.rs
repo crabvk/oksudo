@@ -17,7 +17,7 @@ impl AppPaths {
         Self::from_env_impl(false)
     }
 
-    /// Strict resolution for `oksudo-askpass`: prevents redirecting `config.json`
+    /// Strict resolution for `oksudo-askpass`: prevents redirecting `config.toml`
     /// via `XDG_CONFIG_HOME` independently of `XDG_STATE_HOME` (which would let a
     /// direct caller swap in a permissive policy while loading real state credentials).
     pub fn from_env_strict() -> Result<Self> {
@@ -75,7 +75,7 @@ impl AppPaths {
     }
 
     pub fn config_file(&self) -> PathBuf {
-        self.config_dir.join("config.json")
+        self.config_dir.join("config.toml")
     }
 
     pub fn credential_file(&self) -> PathBuf {

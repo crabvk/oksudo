@@ -24,4 +24,5 @@ sha1.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 zeroize.workspace = true

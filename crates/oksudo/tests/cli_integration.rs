@@ -1,6 +1,6 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,106 +50,255 @@ sys.exit(23)
     sudo_path
 }
 
+fn write_fake_shell(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write fake shell");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod shell");
+    path
+}
+
+fn system_bash_canonical() -> PathBuf {
+    for candidate in ["/usr/bin/bash", "/bin/bash"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return fs::canonicalize(p).expect("canonicalize system bash");
+        }
+    }
+    panic!("expected /usr/bin/bash or /bin/bash to exist on test host");
+}
+
+fn write_ignoring_broken_pipe(mut writer: impl Write, data: &[u8]) {
+    if let Err(err) = writer.write_all(data)
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        panic!("write to child stdin failed: {err}");
+    }
+}
+
+struct RunFixture {
+    dir: TempDir,
+    config_base: PathBuf,
+    system_bash: PathBuf,
+    path_env: String,
+}
+
+impl RunFixture {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let config_base = dir.path().join("xdg-config");
+        write_fake_sudo(dir.path());
+        // Put a decoy `bash` first on PATH to prove `oksudo run` ignores caller PATH for shells
+        write_fake_shell(dir.path(), "bash");
+        let path_env = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Self {
+            dir,
+            config_base,
+            system_bash: system_bash_canonical(),
+            path_env,
+        }
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(oksudo_bin());
+        cmd.args(args)
+            .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", &self.config_base)
+            .env("PATH", &self.path_env);
+        cmd
+    }
+
+    fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> std::process::Output {
+        let mut child = self
+            .cmd(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn oksudo");
+        write_ignoring_broken_pipe(child.stdin.take().unwrap(), input);
+        child.wait_with_output().unwrap()
+    }
+}
+
+fn assert_rejected_before_sudo(out: &std::process::Output) {
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("fixture stderr"));
+}
+
 #[test]
-fn runner_delegates_args_env_stdio_exit_and_signals() {
-    let dir = TempDir::new().unwrap();
-    write_fake_sudo(dir.path());
+fn run_delegates_scripts_flags_env_stdio_exit_and_signals() {
+    let fx = RunFixture::new();
     let expected_askpass = askpass_bin();
 
-    // Ensure fake sudo is first on PATH (and python3 stays reachable)
-    let path_env = format!(
-        "{}:{}",
-        dir.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-
-    let mut child = Command::new(oksudo_bin())
-        .args(["printf", "%s", "two words", "$(literal)"])
-        .env("HOME", dir.path())
-        .env("PATH", &path_env)
+    // Inline `-c` script: resolves trusted system bash (ignoring PATH decoy), forces stdin=/dev/null
+    let mut child = fx
+        .cmd(&["run", "-c", "printf '%s' 'two words' '$(literal)'"])
         .env("SUDO_ASKPASS", "/wrong/askpass")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn oksudo");
-
     let child_pid = child.id();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"fixture input\n")
-        .unwrap();
+    write_ignoring_broken_pipe(child.stdin.take().unwrap(), b"ignored stdin\n");
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(23));
 
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         report["args"],
-        serde_json::json!(["-k", "-A", "printf", "%s", "two words", "$(literal)"])
+        serde_json::json!([
+            "-k",
+            "-A",
+            "--",
+            fx.system_bash.to_str().unwrap(),
+            "-c",
+            "printf '%s' 'two words' '$(literal)'"
+        ])
     );
     assert_eq!(report["pid"].as_u64(), Some(u64::from(child_pid)));
-    assert_eq!(report["input"], "fixture input\n");
+    assert_eq!(report["input"], "");
     assert_eq!(
         report["askpass"].as_str(),
         Some(expected_askpass.to_str().unwrap())
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "fixture stderr\n");
 
-    // Forward sudo options (including `-h <host>`) and `--` disambiguation
-    for (args, expected) in [
-        (
-            vec!["-u", "nobody", "id"],
-            vec!["-k", "-A", "-u", "nobody", "id"],
-        ),
-        (
-            vec!["-h", "myhost", "id"],
-            vec!["-k", "-A", "-h", "myhost", "id"],
-        ),
-        (
-            vec!["--", "status", "--flag"],
-            vec!["-k", "-A", "--", "status", "--flag"],
-        ),
-        (vec!["clear"], vec!["-k", "-A", "clear"]),
-    ] {
-        let out = Command::new(oksudo_bin())
-            .args(&args)
-            .env("HOME", dir.path())
-            .env("PATH", &path_env)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(23));
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["args"], serde_json::json!(expected));
-    }
+    // Stdin multiline script: full script moved to `-c`, sudo receives empty stdin, stdout preserved
+    let multiline = "cmd1 <<'EOF'\nline 1\nline 2\nEOF\n";
+    let stdin_out = fx.run_with_stdin(&["run"], multiline.as_bytes());
+    assert_eq!(stdin_out.status.code(), Some(23));
+    let stdin_report: Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+    assert_eq!(
+        stdin_report["args"],
+        serde_json::json!([
+            "-k",
+            "-A",
+            "--",
+            fx.system_bash.to_str().unwrap(),
+            "-c",
+            multiline
+        ])
+    );
+    assert_eq!(stdin_report["input"], "");
+}
+
+#[test]
+fn run_forwards_shell_sudo_flags_and_signals() {
+    let fx = RunFixture::new();
+    let fake_fish = fs::canonicalize(write_fake_shell(fx.dir.path(), "fish")).unwrap();
+
+    // Explicitly permit the fixture fish path in policy config
+    let cfg_dir = fx.config_base.join("oksudo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let mut cfg = Config::default_for_home(fx.dir.path());
+    cfg.allowed_shells = vec!["bash".into(), fake_fish.to_str().unwrap().into()];
+    cfg.save(&cfg_dir.join("config.toml")).unwrap();
+
+    // Forward shell & sudo flags (`-s`, `-u`, `-g`, `-E`, `-D`)
+    let flag_out = fx
+        .cmd(&[
+            "run", "-s", "fish", "-u", "nobody", "-g", "wheel", "-E", "-D", "/tmp", "-c", "echo 1",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(flag_out.status.code(), Some(23));
+    let flag_report: Value = serde_json::from_slice(&flag_out.stdout).unwrap();
+    assert_eq!(
+        flag_report["args"],
+        serde_json::json!([
+            "-k",
+            "-A",
+            "-u",
+            "nobody",
+            "-g",
+            "wheel",
+            "-E",
+            "-D",
+            "/tmp",
+            "--",
+            fake_fish.to_str().unwrap(),
+            "-c",
+            "echo 1"
+        ])
+    );
 
     // Signal preservation
-    let sig_out = Command::new(oksudo_bin())
-        .arg("id")
-        .env("HOME", dir.path())
-        .env("PATH", &path_env)
+    let sig_out = fx
+        .cmd(&["run", "-c", "id"])
         .env("FIXTURE_SIGNAL", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(sig_out.status.signal(), Some(15));
 
-    // Bare `--` and `--help` do not execute sudo
-    let bare = Command::new(oksudo_bin())
-        .arg("--")
-        .env("PATH", &path_env)
-        .output()
-        .unwrap();
-    assert_eq!(bare.status.code(), Some(2));
-    assert!(!String::from_utf8_lossy(&bare.stderr).contains("fixture stderr"));
+    // Symlinked `sh` preserves its `sh` basename (`argv[0]`) and respects allowlist
+    cfg.default_shell = "sh".into();
+    cfg.allowed_shells = vec!["sh".into()];
+    cfg.save(&cfg_dir.join("config.toml")).unwrap();
 
-    let help = Command::new(oksudo_bin())
-        .arg("--help")
-        .env("PATH", &path_env)
+    let sh_out = fx
+        .cmd(&["run", "-s", "sh", "-c", "echo 1"])
+        .stdin(Stdio::null())
         .output()
         .unwrap();
+    assert_eq!(sh_out.status.code(), Some(23));
+    let sh_report: Value = serde_json::from_slice(&sh_out.stdout).unwrap();
+    let sh_exec = sh_report["args"][3].as_str().unwrap();
+    assert_eq!(
+        Path::new(sh_exec).file_name().and_then(|s| s.to_str()),
+        Some("sh"),
+        "expected resolved sh path to keep 'sh' basename, got {sh_exec}"
+    );
+
+    // Restricting allowlist to only `bash` must reject `-s sh` even if `/usr/bin/sh -> bash`
+    cfg.default_shell = "bash".into();
+    cfg.allowed_shells = vec!["bash".into()];
+    cfg.save(&cfg_dir.join("config.toml")).unwrap();
+    let denied_sh = fx
+        .cmd(&["run", "-s", "sh", "-c", "echo 1"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_rejected_before_sudo(&denied_sh);
+    assert!(
+        String::from_utf8_lossy(&denied_sh.stderr).contains("shell.allowed"),
+        "expected error to reference shell.allowed, got: {}",
+        String::from_utf8_lossy(&denied_sh.stderr)
+    );
+}
+
+#[test]
+fn run_rejects_invalid_scripts_shells_and_legacy_syntax() {
+    let fx = RunFixture::new();
+    let untrusted_bash = fx.dir.path().join("bash");
+    let symlink_bash = fx.dir.path().join("link-bash");
+    symlink(&fx.system_bash, &symlink_bash).unwrap();
+
+    // Disallowed shell, untrusted path, relative path, symlink outside trusted dir,
+    // empty script, and legacy direct-command syntax are rejected before sudo
+    for args in [
+        &["run", "-s", "python3", "-c", "print(1)"][..],
+        &["run", "-s", untrusted_bash.to_str().unwrap(), "-c", "id"][..],
+        &["run", "-s", symlink_bash.to_str().unwrap(), "-c", "id"][..],
+        &["run", "-s", "./bash", "-D", "/tmp", "-c", "id"][..],
+        &["run", "-c", "   \n  "][..],
+        &["id"][..],
+    ] {
+        let out = fx.cmd(args).stdin(Stdio::null()).output().unwrap();
+        assert_rejected_before_sudo(&out);
+    }
+
+    // NUL byte and oversized script (> 64 KiB) on stdin are rejected before sudo
+    assert_rejected_before_sudo(&fx.run_with_stdin(&["run"], b"echo hi\0bad"));
+    assert_rejected_before_sudo(&fx.run_with_stdin(&["run"], &vec![b'a'; 65 * 1024]));
+
+    let help = fx.cmd(&["--help"]).output().unwrap();
     assert!(help.status.success());
     assert!(!String::from_utf8_lossy(&help.stderr).contains("fixture stderr"));
 }
@@ -158,9 +307,11 @@ fn runner_delegates_args_env_stdio_exit_and_signals() {
 fn runner_reports_missing_sudo() {
     let dir = TempDir::new().unwrap();
     let out = Command::new(oksudo_bin())
-        .arg("id")
+        .args(["run", "-c", "id"])
         .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
         .env("PATH", dir.path())
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -311,17 +462,29 @@ fn headless_askpass_totp_approval_denial_and_cli_management_flow() {
     assert_eq!(entries[2].status, AuditStatus::Denied);
     assert_eq!(entries[3].status, AuditStatus::Blocked);
 
-    // `oksudo config --no-expire` & `--show`
+    // `oksudo config --no-expire`, `--default-shell fish`, & `--show`
     assert!(
         env.run(oksudo_bin(), &env.home, &["config", "--no-expire"], None)
             .status
             .success()
     );
+    assert!(
+        env.run(
+            oksudo_bin(),
+            &env.home,
+            &["config", "--default-shell", "fish"],
+            None
+        )
+        .status
+        .success()
+    );
 
     let show_out = env.run(oksudo_bin(), &env.home, &["config", "--show"], None);
     assert!(show_out.status.success());
-    let parsed: Value = serde_json::from_slice(&show_out.stdout).unwrap();
-    assert_eq!(parsed["expirationHours"], 0);
+    let show_str = String::from_utf8(show_out.stdout).unwrap();
+    let parsed = Config::parse_str(&show_str, &env.home).unwrap();
+    assert_eq!(parsed.expiration_hours, 0);
+    assert_eq!(parsed.default_shell, "fish");
 
     // `oksudo revoke` removes credential
     assert!(
@@ -336,7 +499,11 @@ fn headless_askpass_totp_approval_denial_and_cli_management_flow() {
     );
 
     // Corrupt config never outputs password
-    fs::write(env.paths.config_file(), r#"{"requireUserConfirmation": 0}"#).unwrap();
+    fs::write(
+        env.paths.config_file(),
+        "[policy]\nrequire_user_confirmation = 0\n",
+    )
+    .unwrap();
     let corrupt_out = env.run(askpass_bin(), &env.home, &[], None);
     assert!(!corrupt_out.status.success());
     assert_eq!(corrupt_out.stdout, b"");

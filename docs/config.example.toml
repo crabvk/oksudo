@@ -1,0 +1,48 @@
+# oksudo configuration
+# Copy to ~/.config/oksudo/config.toml
+#
+# All sections and keys are optional; omitted keys use the defaults shown below.
+# Unknown keys, wrong types, or out-of-range values fail closed.
+
+[policy]
+# Require interactive approval (GUI Allow/Deny dialog, or TOTP in headless/SSH
+# sessions) before releasing the stored sudo password.
+# Set to false only if you rely on key-passphrase unlock or scoped automation.
+require_user_confirmation = true
+
+# Working directories from which sudo requests are allowed.
+# Every entry must be an absolute path; symlinks are canonicalized at runtime.
+allowed_paths = ["/home/your-user", "/tmp"]
+
+# Direct parent process names allowed to invoke oksudo-askpass.
+allowed_processes = ["sudo"]
+
+# Hours before a stored password expires and must be re-saved with
+# `oksudo set` (or `oksudo totp set-password` for headless). Set to 0 to
+# disable expiration (max: 876000).
+expiration_hours = 168
+
+[rate_limit]
+# Maximum askpass attempts allowed within a rolling 1-hour window (min: 1).
+max_attempts_per_hour = 30
+
+# Lockout duration in minutes after exceeding max_attempts_per_hour (1..=525600).
+lockout_minutes = 15
+
+[shell]
+# Default shell used by `oksudo run` when `-s/--shell` is not passed.
+# Must match an entry in `allowed`.
+default = "bash"
+
+# Shells permitted for `oksudo run` (bare names resolved in trusted system
+# directories, or explicit absolute paths).
+allowed = ["bash", "sh", "zsh", "fish", "dash"]
+
+[dialog]
+# Seconds before the GUI approval dialog auto-denies (5..=86400).
+timeout_seconds = 60
+
+# Allow resizing the GUI approval window.
+# Keep false for automatic floating on tiling WMs like Sway without WM rules;
+# set true if you want a resizable dialog (pair with a floating rule on Sway).
+resizable = false
